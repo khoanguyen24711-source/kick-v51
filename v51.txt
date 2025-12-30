@@ -1,0 +1,167 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <WiFi.h>
+#include <vector>
+
+// --- v44 準拠ピン設定 ---
+const uint16_t kSendPin = 25;
+const uint16_t kRecvPin = 32;
+
+IRrecv irrecv(kRecvPin);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData {
+  String name; uint64_t kick; uint64_t pwr; uint64_t vUp; uint64_t vDown; uint16_t bits; decode_type_t type;
+};
+std::vector<IRData> irList;
+
+int currentTab = 0; // 0:HOME, 1:MAKER_LIST, 2:REMOTE_CONTROL, 3:WIFI_SCAN
+int selectedMaker = -1;
+int scrollY = 0;
+int lastTouchY = -1;
+String broMessage = "V27 FUSION READY!";
+
+// --- 液晶設定 (v44 構成・ピン27完全維持) ---
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); }
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true; c.x_min = 0; c.x_max = 319; c.y_min = 0; c.y_max = 479; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+void drawBlobman(int x, int y) {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextSize(2);
+  lcd.drawString("^ ^", x-15, y-45);
+  lcd.drawString(" ◡ ", x-15, y-20);
+}
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+
+  if (currentTab == 0) { // HOME
+    lcd.drawCenterString("V27 FUSION SYSTEM", 160, 10);
+    drawBlobman(100, 250);
+    lcd.drawRect(210, 60, 100, 60, TFT_WHITE); lcd.drawCenterString("IR SCAN", 260, 85);
+    lcd.drawRect(210, 140, 100, 60, TFT_WHITE); lcd.drawCenterString("WF SCAN", 260, 165);
+    lcd.drawRect(210, 220, 100, 60, TFT_WHITE); lcd.drawCenterString("KICK TAB", 260, 245);
+  } 
+  else if (currentTab == 1) { // MAKER LIST
+    lcd.drawCenterString("[ SELECT MAKER ]", 160, 10);
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 60 + (i * 60) + scrollY;
+      if (itemY > 40 && itemY < 410) {
+        lcd.drawRect(10, itemY, 300, 50, TFT_WHITE);
+        lcd.drawCenterString(irList[i].name, 160, itemY + 15);
+      }
+    }
+  } 
+  else if (currentTab == 2) { // REMOTE CONTROL (各メーカー内部)
+    IRData &m = irList[selectedMaker];
+    lcd.drawCenterString(m.name + " KICK MENU", 160, 10);
+    // KICKボタン (v44のメイン機能)
+    lcd.fillRect(20, 60, 280, 70, TFT_RED);
+    lcd.setTextColor(TFT_WHITE);
+    lcd.drawCenterString("BLOBMAN KICK", 160, 85);
+    // ユーザー追加要望ボタン
+    lcd.drawRect(20, 150, 280, 50, TFT_WHITE); lcd.drawCenterString("POWER ON/OFF", 160, 165);
+    lcd.drawRect(20, 220, 130, 60, TFT_WHITE); lcd.drawCenterString("VOL +", 85, 240);
+    lcd.drawRect(170, 220, 130, 60, TFT_WHITE); lcd.drawCenterString("VOL -", 235, 240);
+    
+    lcd.drawRect(20, 300, 280, 50, TFT_DARKGREY); lcd.drawCenterString("LAG INJECTION", 160, 315);
+  }
+  else if (currentTab == 3) { // WIFI SCAN
+    lcd.drawCenterString("[ WIFI SCANNER ]", 160, 10);
+    int n = WiFi.scanNetworks();
+    for (int i = 0; i < n && i < 8; ++i) {
+      lcd.drawString(WiFi.SSID(i).substring(0, 20) + " [" + String(WiFi.RSSI(i)) + "]", 10, 60 + (i * 35));
+    }
+  }
+
+  // フッター
+  lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+  lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+  if (currentTab != 0) {
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void setup() {
+  irrecv.enableIRIn(); irsend.begin();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+
+  // 各メーカーの正確なコード設定 (KICK, PWR, VOL+, VOL-)
+  irList.push_back({"SONY", 0xA90, 0xA80, 0x490, 0xC90, 12, SONY});
+  irList.push_back({"PANASONIC", 0x40040100BCBD, 0x40040100BCBD, 0x400401000405, 0x400401008485, 48, PANASONIC});
+  irList.push_back({"SHARP", 0x41A2, 0x41A2, 0x4222, 0x4122, 15, SHARP});
+  irList.push_back({"SAMSUNG", 0xE0E040BF, 0xE0E040BF, 0xE0E0E01F, 0xE0E0D12E, 32, SAMSUNG});
+  irList.push_back({"LG", 0x20DF10EF, 0x20DF10EF, 0x20DF40BF, 0x20DFC03F, 32, NEC});
+  irList.push_back({"HISENSE", 0xFDB04F, 0xFD0BF4, 0xFD22DD, 0xFDC23D, 32, NEC});
+
+  lcd.init();
+  lcd.setRotation(0);
+  uint16_t cal[8] = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(cal);
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab == 0) { // HOME
+      if (tx > 210) {
+        if (ty > 60 && ty < 120) { // IR SCAN
+          broMessage = "IR SCANNING..."; drawUI();
+          unsigned long s = millis();
+          while(millis() - s < 5000) {
+            if (irrecv.decode(&results)) {
+              irList.push_back({"CAPTURED SIG", results.value, 0, 0, 0, (uint16_t)results.bits, results.decode_type});
+              broMessage = "IR CAPTURED!"; drawUI(); delay(500); break;
+            }
+          }
+          irrecv.resume(); drawUI();
+        } else if (ty > 140 && ty < 200) { // WF SCAN
+          broMessage = "WIFI SCANNING..."; drawUI(); currentTab = 3; drawUI();
+        } else if (ty > 220 && ty < 280) { // KICK TAB (LIST)
+          currentTab = 1; scrollY = 0; drawUI(); delay(200);
+        }
+      }
+    } else { // 共通BACKボタン
+      if (tx > 210 && ty > 420) { currentTab = 0; drawUI(); delay(200); return; }
+      
+      if (currentTab == 1) { // メーカー選択
+        for (int i = 0; i < (int)irList.size(); i++) {
+          int itemY = 60 + (i * 60) + scrollY;
+          if (ty >= itemY && ty <= itemY + 50) { selectedMaker = i; currentTab = 2; drawUI(); delay(200); return; }
+        }
+      } else if (currentTab == 2) { // リモコン操作
+        IRData &m = irList[selectedMaker]; uint64_t code = 0;
+        if (ty > 60 && ty < 130) { code = m.kick; broMessage = "BLOBMAN KICKING!!"; }
+        else if (ty > 150 && ty < 200) { code = m.pwr; broMessage = "POWER SENT"; }
+        else if (tx < 160 && ty > 220 && ty < 280) { code = m.vUp; broMessage = "VOLUME +"; }
+        else if (tx > 160 && ty > 220 && ty < 280) { code = m.vDown; broMessage = "VOLUME -"; }
+        
+        if (code > 0) { irsend.send(m.type, code, m.bits); irrecv.enableIRIn(); delay(300); }
+      }
+    }
+  }
+  delay(10);
+}
